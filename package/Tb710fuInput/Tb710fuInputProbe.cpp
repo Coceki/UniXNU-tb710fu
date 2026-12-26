@@ -137,6 +137,8 @@ inline void wr32(const Region &region, uint32_t offset, uint32_t value)
 }
 
 #include "Tb710fuPogo.h"
+#include "Tb710fuPogoGestures.h"
+#include "Tb710fuPogoMultitouch.h"
 
 /* ---- state ---- */
 
@@ -174,6 +176,7 @@ enum HidDeviceKind {
     kHidPogoMouse = 7,
     kHidTrackpad = 8,
     kHidTouchCtrl = 9,
+    kHidCoverMT = 10,
 };
 
 struct InputBuffers {
@@ -191,6 +194,7 @@ struct InputBuffers {
     uint64_t pogoMouseVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t trackpadVtable[TB710FU_HID_VTABLE_SLOTS];
     uint64_t touchCtrlVtable[TB710FU_HID_VTABLE_SLOTS];
+    uint64_t coverTable[TB710FU_HID_VTABLE_SLOTS];
     opd2515_touch::TouchGestureEngine gesture;
     opd2515_touch::GestureConfig activeCfg;
     opd2515_kbd::KbdTouchSplitState kbdSplit;
@@ -219,6 +223,19 @@ bool gPenVtableReady = false;
 bool gPogoMouseVtableReady = false;
 bool gTrackpadVtableReady = false;
 bool gTouchCtrlVtableReady = false;
+
+::IOService *gCoverMT = nullptr;
+IOBufferMemoryDescriptor *gCoverBuf = nullptr;
+PogoMT::Features coverFeatures{};
+PogoMT::Stream coverStream{};
+uint32_t coverFrames, coverReject, coverErrors, coverPeak;
+static unsigned coverLoad(const uint32_t *p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+static void coverBump(uint32_t *p) {
+    (void)__atomic_fetch_add(p, 1u, __ATOMIC_RELAXED);
+}
+
 bool gHidMetaAttempted = false;
 bool gTouchReportSent = false;
 bool gKeysReportSent = false;
@@ -631,7 +648,7 @@ bool adopt_vtable(::IOService *device, uint64_t *table, HidDeviceKind kind)
     install_hid_override(table, TB710FU_HID_SLOT_NEW_REPORT_DESC, (void *)&hid_new_report_descriptor);
     install_hid_override(table, kHidSlotNewVendorId, (void *)&hid_new_vendor_id_number);
     install_hid_override(table, kHidSlotNewProductId, (void *)&hid_new_product_id_number);
-    if (kind == kHidAls || kind == kHidTrackpad || kind == kHidTouchCtrl) {
+    if (kind == kHidAls || kind == kHidTrackpad || kind == kHidTouchCtrl || kind == kHidCoverMT) {
         install_hid_override(table, kHidSlotGetReport, (void *)&hid_get_report);
         install_hid_override(table, kHidSlotSetReport, (void *)&hid_set_report);
     }
@@ -658,6 +675,8 @@ bool adopt_vtable(::IOService *device, uint64_t *table, HidDeviceKind kind)
         gPogoMouseVtableReady = true;
     } else if (kind == kHidTrackpad) {
         gTrackpadVtableReady = true;
+    } else if (kind == kHidCoverMT) {
+        /* Readiness is tracked by gCoverBuf. */
     } else if (kind == kHidTouchCtrl) {
         gTouchCtrlVtableReady = true;
     } else {
@@ -799,6 +818,9 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
     } else if ((const void *)self == (const void *)gPenDevice) {
         descriptor = tb710fu_hid_pen_descriptor;
         length = tb710fu_hid_pen_descriptor_bytes;
+    } else if (gCoverMT && (const void *)self == (const void *)gCoverMT) {
+        descriptor = PogoMT::descriptor;
+        length = sizeof(PogoMT::descriptor);
     } else if ((const void *)self == (const void *)gPogoMouseDevice) {
         descriptor = tb710fu_hid_pogo_mouse_descriptor;
         length = tb710fu_hid_pogo_mouse_descriptor_bytes;
@@ -818,6 +840,7 @@ IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out)
 OSNumber *hid_new_vendor_id_number(const void *self)
 {
     uint32_t vid = 0x17EFu;
+    if (gCoverMT && self == gCoverMT) return OSNumber::withNumber(0x05ACu, 32);
     if ((const void *)self == (const void *)gAlsDevice) {
         vid = 0x05ACu;
     } else if ((const void *)self == (const void *)gTrackpadDevice ||
@@ -831,6 +854,23 @@ void touch_apply_mode_change(uint32_t mode, const char *source);
 
 IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options)
 {
+    if (gCoverMT && self == gCoverMT) {
+        if (!report || reportType != 2u)
+            return kIOReturnUnsupported;
+        uint8_t pkt[96] = {};
+        unsigned id = options & 255u;
+        unsigned n = coverFeatures.get(id, pkt);
+        if (!n)
+            return kIOReturnUnsupported;
+        unsigned first = (report->getLength() + 1 == n) ? 1 : 0;
+        if (n - first > report->getLength() || report->writeBytes(0, pkt + first, n - first) != n - first)
+            return kIOReturnNoSpace;
+        if (id == 0xdb || id == 0xd9 || (id == 1 && pkt[0] == 0xd9)) {
+            if (__atomic_exchange_n(&coverFeatures.geometry, 1u, __ATOMIC_ACQ_REL) == 0u)
+                TB710FU_LOG("pogo: sensor query completed id=%u\n", id);
+        }
+        return kIOReturnSuccess;
+    }
     if (!report) return kIOReturnBadArgument;
     if ((const void *)self == (const void *)gTrackpadDevice ||
         (const void *)self == (const void *)gTouchCtrlDevice) {
@@ -902,6 +942,21 @@ IOReturn hid_get_report(const void *self, IOMemoryDescriptor *report, uint32_t r
 
 IOReturn hid_set_report(const void *self, IOMemoryDescriptor *report, uint32_t reportType, uint32_t options)
 {
+    if (gCoverMT && self == gCoverMT) {
+        if (!report || !report->getLength())
+            return kIOReturnBadArgument;
+        const unsigned id = options & 255u;
+        if (id == 1) {
+            uint8_t q[2] = {};
+            const unsigned n = report->getLength() >= 2 ? 2 : 1;
+            if (report->readBytes(0, q, n) != n)
+                return kIOReturnBadArgument;
+            unsigned reg = q[0] == 1 ? q[1] : q[0];
+            __atomic_store_n(&coverFeatures.last, reg, __ATOMIC_RELEASE);
+        }
+        coverBump(&coverFeatures.configs);
+        return kIOReturnSuccess;
+    }
     if ((const void *)self == (const void *)gTrackpadDevice ||
         (const void *)self == (const void *)gTouchCtrlDevice) {
         if (!report || reportType != 2u /* kIOHIDReportTypeFeature */) return kIOReturnUnsupported;
@@ -985,6 +1040,7 @@ IOReturn hid_set_report(const void *self, IOMemoryDescriptor *report, uint32_t r
 OSNumber *hid_new_product_id_number(const void *self)
 {
     uint32_t pid = 0x0001u;
+    if (gCoverMT && self == gCoverMT) return OSNumber::withNumber(0x0002u, 32);
     if ((const void *)self == (const void *)gTouchDevice) {
         pid = 0x0001u;
     } else if ((const void *)self == (const void *)gKeysDevice) {
@@ -1145,7 +1201,7 @@ const OSMetaClass *ensure_hid_metaclass()
     device->setProperty("ProductID", product_id, 32);
     device->setProperty("VersionNumber", 0x0100, 32);
     device->setProperty("Transport",
-                        kind == kHidKeys ? "SPMI"
+                        kind == kHidCoverMT ? "USB" : kind == kHidKeys ? "SPMI"
                         : (kind == kHidAls || kind == kHidAccel) ? "ADSP" : "SPI");
     if (kind == kHidTouch || kind == kHidPen) {
         char uuid[37];
@@ -1161,7 +1217,7 @@ const OSMetaClass *ensure_hid_metaclass()
     /* The generic event personality: without it the family creates the
      * interface but no event service, and nothing reaches WindowServer.
      * Omit on ALS so AppleUSBALSService (AppleHIDALSService.kext) claims it. */
-    if (kind != kHidAls && kind != kHidTouchCtrl) {
+    if (kind != kHidAls && kind != kHidTouchCtrl && kind != kHidCoverMT) {
         device->setProperty("HIDDefaultBehavior", kOSBooleanTrue);
     }
     return device;
@@ -1495,6 +1551,39 @@ void pen_submit(int in_range, int tip, int barrel1, int barrel2,
     }
 }
 
+// Called only by the upstream Pogo worker. Single finger and buttons remain on its mouse.
+static bool coverSend(unsigned n, const int8_t *id, const int32_t *x, const int32_t *y, uint64_t now) {
+    if (!gCoverBuf || !gCoverMT || !gBuf)
+        return false;
+    uint8_t report[96] = {};
+    unsigned bytes = coverStream.frame(n, id, x, y, now, report);
+    if (!bytes) {
+        if (n)
+            coverBump(&coverReject);
+        return false;
+    }
+    const auto rc = submit_report(gCoverMT, gBuf->coverTable, gCoverBuf, report, bytes);
+    if (rc != kIOReturnSuccess) {
+        coverBump(&coverErrors);
+        return false;
+    }
+    coverBump(&coverFrames);
+    if (n > coverLoad(&coverPeak)) {
+        __atomic_store_n(&coverPeak, n, __ATOMIC_RELEASE);
+        TB710FU_LOG("pogo: MT submitted contacts=%u bytes=%u\n", n, bytes);
+    }
+    if (!n) {
+        // End a gesture with a zero-contact frame.
+        report[9] = (uint8_t)(report[9] + 1u);
+        if (submit_report(gCoverMT, gBuf->coverTable, gCoverBuf, report, 12u) != kIOReturnSuccess)
+            coverBump(&coverErrors);
+    }
+    return true;
+}
+static void coverRelease(uint64_t now) {
+    if (coverStream.count)
+        (void)coverSend(0, nullptr, nullptr, nullptr, now);
+}
 void pogo_mouse_submit(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
 {
     uint8_t report[TB710FU_HID_POGO_MOUSE_BYTES];
@@ -1506,7 +1595,7 @@ void pogo_mouse_submit(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
 
 IOLock *gKeyboardLock = nullptr;
 
-void pogo_keyboard_submit(const uint8_t report[8])
+void pogo_keyboard_submit(const uint8_t report[8], bool pulse = false)
 {
     if (!gKeyboardDevice || !gKeyboardVtableReady || !gKeyboardReport || !report) return;
     note_hid_interaction();
@@ -1524,8 +1613,13 @@ void pogo_keyboard_submit(const uint8_t report[8])
             }
         }
     }
+    if (pulse && !lock) return;
     if (lock) IOLockLock(lock);
     (void)submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, report, 8u);
+    if (pulse) {
+        const uint8_t release[8] = {};
+        (void)submit_report(gKeyboardDevice, gBuf->keyboardVtable, gKeyboardReport, release, 8u);
+    }
     if (lock) IOLockUnlock(lock);
 }
 
@@ -2979,6 +3073,32 @@ void keys_start(void)
         }
     }
 
+    int nativePad = 0;
+    (void)PE_parse_boot_argn("pogo-mt", &nativePad, sizeof(nativePad));
+    // The existing mouse retains single-finger motion and physical buttons.
+    // Only publish a second interface if the operator requested native gestures.
+    if (nativePad == 1) {
+        gCoverBuf = IOBufferMemoryDescriptor::withCapacity(96, kIODirectionNone);
+        if (gCoverBuf) {
+            gCoverMT = create_hid_device("TB710FU Multi Touch", 1, 2, 0x05ac, 0x0002,
+                                         gBuf->coverTable, kHidCoverMT);
+            if (gCoverMT) {
+                gCoverMT->setProperty("VersionNumber", 0x0804, 32);
+                gCoverMT->setProperty("LocationID", 0x14400000, 32);
+                gCoverMT->setProperty("Built-In", kOSBooleanFalse);
+                gCoverMT->setProperty("Manufacturer", "Lenovo");
+                if (!start_hid_device(gCoverMT, "TB710FU Multi Touch")) {
+                    gCoverMT->release();
+                    gCoverMT = nullptr;
+                }
+            }
+            if (!gCoverMT) {
+                gCoverBuf->release();
+                gCoverBuf = nullptr;
+            }
+        }
+        TB710FU_LOG("pogo: multitouch interface ready=%u\n", gCoverMT ? 1u : 0u);
+    }
     if (pogo_init(&gPogoState)) {
         auto pogoEntry = [](void *, wait_result_t) {
             bool wasAttached = false;
@@ -3031,7 +3151,19 @@ void keys_start(void)
                 }
             };
 
+            PogoGestures pad{};
+            bool nativeSession = false;
+            bool legacySession = false;
+            uint64_t coverWhen = 0;
+            unsigned maxPadContacts = 0, padSeenActions = 0;
+            int padMask = 0;
+            (void)PE_parse_boot_argn("pogo-gestures", &padMask, sizeof(padMask));
+            if (padMask < 0 || padMask > 15) padMask = 0;
+            if (padMask) TB710FU_LOG("pogo: shortcut mask=%d\n", padMask);
             auto resetSession = [&]() {
+                coverRelease(now_ns());
+                nativeSession = legacySession = false;
+                pad.reset();
                 connected = false;
                 gPogoState.parseState = 0u;
                 gPogoState.rxRawLen = 0u;
@@ -3156,6 +3288,17 @@ void keys_start(void)
                                             TB710FU_LOG("pogo: fnMode=%u\n", gPogoState.fnMode ? 1u : 0u);
                                         } else if (u == 0x0392u) {
                                             gPogoState.tpDisabled = !gPogoState.tpDisabled;
+                                            coverRelease(now);
+                                            nativeSession = legacySession = false;
+                                            pad.reset();
+                                            gPogoState.tapPendingBtn = 0;
+                                            gPogoState.tapReleaseNs = 0;
+                                            gPogoState.prevActiveCount = 0;
+                                            gPogoState.touchHavePrev = gPogoState.scrollValid = false;
+                                            gPogoState.btnRaw = gPogoState.btnRawCount = gPogoState.btnCommitted = 0;
+                                            gPogoState.physClickIsRight = false;
+                                            gPogoState.prevTouchButtons = 0;
+                                            pogo_mouse_submit(0, 0, 0, 0);
                                             TB710FU_LOG("pogo: touchpad disabled=%u\n", gPogoState.tpDisabled ? 1u : 0u);
                                         }
                                     }
@@ -3231,7 +3374,52 @@ void keys_start(void)
 
                                         int8_t dx = 0, dy = 0, wheel = 0;
                                         auto clamp8 = [](int32_t v) -> int8_t { return v > 127 ? 127 : (v < -127 ? -127 : (int8_t)v); };
-                                        if (activeCount == 1u) {
+                                        if ((padMask || gCoverMT) && activeCount > maxPadContacts) {
+                                            maxPadContacts = activeCount;
+                                            TB710FU_LOG("pogo: contact maximum=%u\n", maxPadContacts);
+                                        }
+                                        // Route each gesture once. A late geometry query must not
+                                        // switch a scroll to a native gesture before all fingers lift.
+                                        bool padBusy = rawButtons || outButtons || gPogoState.tapPendingBtn;
+                                        for (unsigned j = 0; j < 8; ++j)
+                                            padBusy = padBusy || gPogoState.lastKbReport[j] != 0;
+                                        if (gCoverMT && activeCount >= 2 && !nativeSession && !legacySession) {
+                                            if (!padBusy && gCoverBuf && coverLoad(&coverFeatures.geometry) && !coverLoad(&coverErrors))
+                                                nativeSession = true;
+                                            else
+                                                legacySession = true;
+                                        }
+                                        if (nativeSession) {
+                                            coverWhen = now;
+                                            if (activeCount >= 2 && !rawButtons && !outButtons && !coverLoad(&coverErrors)) {
+                                                if (!coverSend(activeCount, actId, actX, actY, now))
+                                                    coverRelease(now);
+                                            } else
+                                                coverRelease(now);
+                                        }
+                                        const auto ge = nativeSession ? PogoGestures::Event{0, 0, true, true}
+                                                                      : pad.step(activeCount, actId, actX, actY, now, padBusy, (unsigned)padMask);
+                                        if (!activeCount) {
+                                            nativeSession = false;
+                                            legacySession = false;
+                                            pad.reset();
+                                        }
+                                        if (ge.moved)
+                                            gPogoState.tapMoved = true;
+                                        if (ge.eat) {
+                                            gPogoState.touchHavePrev = gPogoState.scrollValid = false;
+                                            gPogoState.accScrollY = gPogoState.accX = gPogoState.accY = 0;
+                                            gPogoState.trackId = -1;
+                                            if (ge.key && !padBusy) {
+                                                uint8_t shortcut[8] = {(uint8_t)ge.mod, 0, (uint8_t)ge.key};
+                                                pogo_keyboard_submit(shortcut, true);
+                                                const unsigned bit = 1u << (ge.key & 31u);
+                                                if (!(padSeenActions & bit)) {
+                                                    padSeenActions |= bit;
+                                                    TB710FU_LOG("pogo: gesture recognized mask=0x%x\n", padSeenActions);
+                                                }
+                                            }
+                                        } else if (activeCount == 1u) {
                                             gPogoState.scrollValid = false;
                                             gPogoState.accScrollY = 0;
                                             if (gPogoState.touchHavePrev && gPogoState.trackId == actId[0]) {
@@ -3297,6 +3485,13 @@ void keys_start(void)
                             gPogoState.rxRawLen = 0u;
                         }
                     }
+                }
+                if (nativeSession && now > coverWhen && now - coverWhen > 350000000ull) {
+                    coverRelease(now);
+                    nativeSession = legacySession = false;
+                    pad.reset();
+                    gPogoState.tapMoved = true;
+                    gPogoState.prevActiveCount = 0;
                 }
                 if (gPogoState.tapPendingBtn != 0u && now >= gPogoState.tapReleaseNs) {
                     gPogoState.tapPendingBtn = 0u;
@@ -3604,6 +3799,12 @@ extern "C" void tb710fu_input_report(void)
            gPogoState.uartReady ? 1u : 0u,
            gPogoState.rxFrames,
            gPogoState.rxErrors);
+    if (gCoverMT) {
+        printf("TB710FU Pogo MT: reads=%u writes=%u geometry=%u accepted=%u peak=%u bad=%u err=%u\n",
+               coverLoad(&coverFeatures.requests), coverLoad(&coverFeatures.configs),
+               coverLoad(&coverFeatures.geometry), coverLoad(&coverFrames), coverLoad(&coverPeak),
+               coverLoad(&coverReject), coverLoad(&coverErrors));
+    }
     printf("TB710FU Standby: ready=%u fail=%d entries=%u phase=%u reason=%u intid=%u ticks=%u sp=%u masked=%u cf=%u\n",
            __atomic_load_n(&tb710fu_wake_ready, __ATOMIC_RELAXED),
            (int)__atomic_load_n(&gStandbyFail, __ATOMIC_RELAXED),
