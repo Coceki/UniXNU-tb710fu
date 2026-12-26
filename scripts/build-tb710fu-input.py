@@ -58,6 +58,7 @@ CPP_SOURCES = [PACKAGE / name for name in (
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuStandby.h', 'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
     'Tb710fuInput.h', 'Tb710fuMem.h', 'Tb710fuGeni.h', 'GeniI2c.h', 'Tb710fuPogo.h',
+    'Tb710fuPogoGestures.h', 'Tb710fuPogoMultitouch.h',
     'Tb710fuBacklightCore.h', 'Tb710fuBacklightControl.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
     'Opd2515TouchProto.h', 'Opd2515TouchGesture.h', 'Opd2515KbdProto.h',
@@ -468,6 +469,7 @@ def main():
         'host_checks': 'scripts/check-tb710fu-input-host.py',
         'boot_arguments': {'touch': 'tb710fu-touch=0..3', 'keys': 'tb710fu-keys=0..1',
                            'fuse': 'tb710fu-touch-fuse=1', 'irq': 'tb710fu-touch-irq=1',
+                           'pogo_mt': 'pogo-mt=0..1', 'pogo_gestures': 'pogo-gestures=0..15',
                            'trace': 'tb710fu-input-verbose=1'},
         'hid_vtable': {'slots': len(slots) if slots else None,
                        'named': [{'slot': s, 'diversity': f'0x{d:04x}'}
